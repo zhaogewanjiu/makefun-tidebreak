@@ -1,0 +1,1009 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TIDEBREAK — Turn-Based Tactics of the Sunken Isles</title>
+<style>
+  html,body{margin:0;padding:0;background:#073b4c;height:100%;overflow:hidden;
+    font-family:"Trebuchet MS","Segoe UI",Verdana,sans-serif;}
+  #wrap{display:flex;align-items:center;justify-content:center;height:100vh;
+    background:radial-gradient(1200px 700px at 30% 20%,#0b5a6e 0%,#073b4c 55%,#04222e 100%);}
+  canvas{display:block;border-radius:10px;box-shadow:0 18px 60px rgba(0,0,0,.55);}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="1280" height="800"></canvas></div>
+<script>
+"use strict";
+/* =====================================================================
+   TIDEBREAK — a turn-based tactics game of the tide-drowned isles.
+   Three heroes cross a living archipelago. Every two rounds the tide
+   rises and drowns every low sandbar, cutting the map in half and
+   rewriting every path. Light the three Sun Altars — or defeat the
+   reef-host that guards them — before round 12 ends.
+   One static file, no network, keyboard + mouse.
+   ===================================================================== */
+
+// ---------- board geometry ----------
+const COLS = 8, ROWS = 8, CELL = 90;
+const BOARD_X = 14, BOARD_Y = 64;              // board is 720x720 px
+const PANEL_X = 748, PANEL_W = 518;
+const ROUND_LIMIT = 12;
+
+// ---------- terrain ----------
+// G grass (high)  S sandbar (low: floods at high tide)  P palm islet (cover)
+// R reef-rock (blocked)  W open water (blocked)  A Sun Altar (high, goal)
+const MAP_ROWS = [
+  "GGPGAGPG",
+  "GPRGGGPG",
+  "SSGSSPSS",
+  "SSSASSSS",
+  "WPSSSPSW",
+  "GGSGRGGG",
+  "GPGGGPGG",
+  "AGGPGGPG",
+];
+const ALTAR_TILES = [[4,0],[3,3],[0,7]];       // north, centre islet, south-west
+
+function terrainAt(x, y) {
+  if (x < 0 || y < 0 || x >= COLS || y >= ROWS) return "W";
+  return MAP_ROWS[y][x];
+}
+function isLowSand(x, y) { return terrainAt(x, y) === "S"; }
+// The tide: rounds 1-2 low, 3-4 high, 5-6 low ... it turns every 2 rounds.
+function tideIsHigh(round) { return Math.floor((round - 1) / 2) % 2 === 1; }
+function tideTurnsNextRound(round) { return tideIsHigh(round) !== tideIsHigh(round + 1); }
+function isFlooded(x, y, round) { return isLowSand(x, y) && tideIsHigh(round); }
+function isPassable(x, y, round) {
+  const t = terrainAt(x, y);
+  if (t === "W" || t === "R") return false;
+  if (isFlooded(x, y, round)) return false;    // drowned sandbars block all movement
+  return true;
+}
+function hasCover(x, y) { return terrainAt(x, y) === "P"; }   // palm shade: -1 damage taken
+
+// ---------- units ----------
+function makeUnit(id, name, title, side, kind, x, y, hp, move, range, dmg, speed, skill) {
+  return { id, name, title, side, kind, x, y, hp, maxHp: hp, move, range, dmg,
+           speed, skill, cooldown: 0, alive: true };
+}
+function heroRoster() {
+  return [
+    makeUnit("kai",  "KAI",  "Waveblade",  "hero", "blade",  3, 6, 19, 3, 1, 5, 7,
+             { name: "RIPTIDE SLASH", desc: "3 dmg + knockback 2", cd: 2, range: 1, dmg: 3 }),
+    makeUnit("lina", "LINA", "Sun Archer", "hero", "archer", 2, 7, 14, 3, 3, 4, 6,
+             { name: "SOLAR VOLLEY",  desc: "5 dmg, range 4",      cd: 3, range: 4, dmg: 5 }),
+    makeUnit("noa",  "NOA",  "Reefmender", "hero", "mender", 5, 6, 15, 4, 2, 3, 5,
+             { name: "HEALING TIDE",  desc: "heal ally 6, range 3", cd: 2, range: 3, dmg: 0 }),
+  ];
+}
+function enemyRoster() {
+  return [
+    makeUnit("eel",     "VOLT EEL",      "reef-host", "enemy", "eel",     7, 0,  9, 4, 1, 4, 8, null),
+    makeUnit("spit1",   "CORAL SPITTER", "reef-host", "enemy", "spitter", 6, 1,  8, 3, 3, 3, 5, null),
+    makeUnit("spit2",   "CORAL SPITTER", "reef-host", "enemy", "spitter", 1, 1,  8, 3, 3, 3, 5, null),
+    makeUnit("brute1",  "CRAB BRUTE",    "reef-host", "enemy", "brute",   3, 1, 13, 3, 1, 4, 4, null),
+    makeUnit("brute2",  "CRAB BRUTE",    "reef-host", "enemy", "brute",   5, 0, 13, 3, 1, 4, 4, null),
+  ];
+}
+
+// ---------- game state ----------
+function createInitialState() {
+  const units = heroRoster().concat(enemyRoster());
+  const s = {
+    round: 1, units, queue: [], turnIndex: 0,
+    moved: 0, acted: false, mode: "move",       // mode: move | attack | skill
+    altarsLit: [false, false, false],
+    cursor: { x: 3, y: 6 }, hover: null,
+    log: ["Light the 3 Sun Altars — or defeat the reef-host.",
+          "Sandbars drown when the tide rises (round 3)."],
+    banner: "", over: false, won: false, busy: false,
+    fx: [], shake: 0, showThreat: true,
+  };
+  buildTurnQueue(s);
+  return s;
+}
+// Initiative: fastest first; heroes win ties. The strip at the top shows it.
+function buildTurnQueue(s) {
+  s.queue = s.units.filter(u => u.alive)
+    .sort((a, b) => (b.speed - a.speed) || (a.side === b.side ? 0 : a.side === "hero" ? -1 : 1))
+    .map(u => u.id);
+  s.turnIndex = 0;
+}
+function unitById(s, id) { return s.units.find(u => u.id === id); }
+function currentUnit(s) {
+  while (s.turnIndex < s.queue.length) {
+    const u = unitById(s, s.queue[s.turnIndex]);
+    if (u && u.alive) return u;
+    s.turnIndex++;
+  }
+  return null;
+}
+function unitAt(s, x, y) { return s.units.find(u => u.alive && u.x === x && u.y === y) || null; }
+function heroesAlive(s) { return s.units.filter(u => u.side === "hero" && u.alive); }
+function enemiesAlive(s) { return s.units.filter(u => u.side === "enemy" && u.alive); }
+function altarsLitCount(s) { return s.altarsLit.filter(Boolean).length; }
+function pushLog(s, line) { s.log.push(line); if (s.log.length > 5) s.log.shift(); }
+
+// ---------- pathfinding (BFS over passable, unoccupied tiles) ----------
+function key(x, y) { return x + "," + y; }
+function reachableTiles(s, unit, budget) {
+  const dist = new Map(), prev = new Map();
+  const start = key(unit.x, unit.y);
+  dist.set(start, 0);
+  const frontier = [[unit.x, unit.y]];
+  while (frontier.length) {
+    const [x, y] = frontier.shift();
+    const d = dist.get(key(x, y));
+    if (d >= budget) continue;
+    for (const [dx, dy] of [[1,0],[-1,0],[0,1],[0,-1]]) {
+      const nx = x + dx, ny = y + dy, k = key(nx, ny);
+      if (dist.has(k)) continue;
+      if (!isPassable(nx, ny, s.round)) continue;
+      const occ = unitAt(s, nx, ny);
+      if (occ && occ.id !== unit.id) continue;
+      dist.set(k, d + 1); prev.set(k, key(x, y));
+      frontier.push([nx, ny]);
+    }
+  }
+  return { dist, prev };
+}
+function findPath(s, unit, tx, ty, budget) {
+  const { dist, prev } = reachableTiles(s, unit, budget);
+  if (!dist.has(key(tx, ty))) return null;
+  const path = [];
+  let k = key(tx, ty);
+  while (k) { const [x, y] = k.split(",").map(Number); path.unshift([x, y]); k = prev.get(k); }
+  return path;
+}
+function manhattan(ax, ay, bx, by) { return Math.abs(ax - bx) + Math.abs(ay - by); }
+// Every tile any living enemy could strike on its next activation:
+// its reachable ground expanded by its weapon range. Drawn as the red wash.
+function threatTiles(s) {
+  const threat = new Set();
+  for (const e of enemiesAlive(s)) {
+    const { dist } = reachableTiles(s, e, e.move);
+    for (const k of dist.keys()) {
+      const [x, y] = k.split(",").map(Number);
+      for (let dx = -e.range; dx <= e.range; dx++)
+        for (let dy = -e.range; dy <= e.range; dy++) {
+          if (Math.abs(dx) + Math.abs(dy) > e.range) continue;
+          const tx = x + dx, ty = y + dy;
+          if (tx >= 0 && ty >= 0 && tx < COLS && ty < ROWS) threat.add(key(tx, ty));
+        }
+    }
+  }
+  return threat;
+}
+function attackRangeTiles(s, unit, range) {
+  const tiles = [];
+  for (let x = 0; x < COLS; x++) for (let y = 0; y < ROWS; y++) {
+    const d = manhattan(unit.x, unit.y, x, y);
+    if (d >= 1 && d <= range) tiles.push([x, y]);
+  }
+  return tiles;
+}
+
+// ---------- combat ----------
+function damagePreview(s, attacker, defender, baseDmg) {
+  let dmg = baseDmg;
+  if (hasCover(defender.x, defender.y)) dmg -= 1;                    // palm shade
+  if (terrainAt(defender.x, defender.y) === "A") dmg -= 2;           // sun ward of an altar
+  if (!isLowSand(attacker.x, attacker.y) && isLowSand(defender.x, defender.y)) dmg += 1; // high ground
+  return Math.max(1, dmg);
+}
+function dealDamage(s, target, dmg, sourceLabel) {
+  target.hp -= dmg;
+  s.fx.push({ x: target.x, y: target.y, text: "-" + dmg, color: "#ff5347", t: 0 });
+  pushLog(s, sourceLabel + " hits " + target.name + " for " + dmg + ".");
+  if (target.hp <= 0 && target.alive) {
+    target.hp = 0; target.alive = false;
+    s.fx.push({ x: target.x, y: target.y, text: "DOWN!", color: "#ffd23f", t: 0 });
+    pushLog(s, target.name + " is washed out of the fight!");
+  }
+  checkEnd(s);
+}
+function knockback(s, attacker, target, tiles) {
+  const dx = Math.sign(target.x - attacker.x), dy = Math.sign(target.y - attacker.y);
+  for (let i = 0; i < tiles; i++) {
+    const nx = target.x + dx, ny = target.y + dy;
+    if (!isPassable(nx, ny, s.round) || unitAt(s, nx, ny)) {
+      dealDamage(s, target, 2, "The reef");       // slammed into rock / deep water
+      pushLog(s, target.name + " slams into the reef (+2).");
+      return;
+    }
+    target.x = nx; target.y = ny;
+  }
+  pushLog(s, target.name + " is hurled back by the riptide!");
+}
+function applyAttack(s, attacker, target) {
+  const dmg = damagePreview(s, attacker, target, attacker.dmg);
+  s.fx.push({ x: target.x, y: target.y, text: "STRIKE", color: "#ffffff", t: 0 });
+  dealDamage(s, target, dmg, attacker.name);
+}
+function castSkill(s, hero, target) {
+  const sk = hero.skill;
+  hero.cooldown = sk.cd;
+  if (hero.kind === "mender") {
+    const healed = Math.min(6, target.maxHp - target.hp);
+    target.hp += healed;
+    s.fx.push({ x: target.x, y: target.y, text: "+" + healed, color: "#3ddc84", t: 0 });
+    pushLog(s, hero.name + " mends " + target.name + " (+" + healed + " HP).");
+    return;
+  }
+  const dmg = damagePreview(s, hero, target, sk.dmg);
+  dealDamage(s, target, dmg, hero.name + "'s " + sk.name);
+  if (hero.kind === "blade" && target.alive) knockback(s, hero, target, 2);
+}
+function altarIndexAt(x, y) { return ALTAR_TILES.findIndex(([ax, ay]) => ax === x && ay === y); }
+function canActivateAltar(s, hero) {
+  // Channeling: a hero must start their activation standing on the altar —
+  // sprinting onto it and lighting it the same turn is not allowed, so the
+  // reef-host (and the tide) get a turn to answer.
+  const i = altarIndexAt(hero.x, hero.y);
+  return i >= 0 && !s.altarsLit[i] && s.moved === 0 ? i : -1;
+}
+function standingOnUnlitAltar(s, hero) {
+  const i = altarIndexAt(hero.x, hero.y);
+  return i >= 0 && !s.altarsLit[i];
+}
+function activateAltar(s, hero) {
+  const i = canActivateAltar(s, hero);
+  if (i < 0) return false;
+  s.altarsLit[i] = true;
+  s.fx.push({ x: hero.x, y: hero.y, text: "ALTAR LIT!", color: "#ffd23f", t: 0 });
+  pushLog(s, hero.name + " lights a Sun Altar! (" + altarsLitCount(s) + "/3)");
+  checkEnd(s);
+  return true;
+}
+function checkEnd(s) {
+  if (s.over) return;
+  if (altarsLitCount(s) >= 3) { s.over = true; s.won = true; s.banner = "THE ISLES BURN BRIGHT — VICTORY!"; }
+  else if (enemiesAlive(s).length === 0) { s.over = true; s.won = true; s.banner = "REEF-HOST DEFEATED — VICTORY!"; }
+  else if (heroesAlive(s).length === 0) { s.over = true; s.won = false; s.banner = "THE TIDE TAKES THE HEROES…"; }
+  else if (s.round > ROUND_LIMIT) { s.over = true; s.won = false; s.banner = "ROUND 12 ENDS — THE ALTARS GO DARK…"; }
+  if (s.over) pushLog(s, s.banner);
+}
+
+// ---------- the tide turns ----------
+function washUnitToHighGround(s, unit) {
+  // A unit caught on a drowning sandbar is swept to the nearest high tile.
+  const seen = new Set([key(unit.x, unit.y)]);
+  const frontier = [[unit.x, unit.y]];
+  while (frontier.length) {
+    const [x, y] = frontier.shift();
+    for (const [dx, dy] of [[1,0],[-1,0],[0,1],[0,-1]]) {
+      const nx = x + dx, ny = y + dy, k = key(nx, ny);
+      if (seen.has(k) || nx < 0 || ny < 0 || nx >= COLS || ny >= ROWS) continue;
+      seen.add(k);
+      if (isPassable(nx, ny, s.round) && !unitAt(s, nx, ny)) {
+        unit.x = nx; unit.y = ny;
+        pushLog(s, unit.name + " is swept to high ground!");
+        return;
+      }
+      frontier.push([nx, ny]);
+    }
+  }
+}
+function applyTideChange(s) {
+  if (tideIsHigh(s.round)) {
+    pushLog(s, "HIGH TIDE! Every sandbar drowns — the isles are cut apart.");
+    for (const u of s.units.filter(u => u.alive && isFlooded(u.x, u.y, s.round))) {
+      dealDamage(s, u, 2, "The rising tide");
+      if (u.alive) washUnitToHighGround(s, u);
+    }
+  } else {
+    pushLog(s, "The tide falls. Sandbars rise, dripping, from the sea.");
+  }
+}
+
+// ---------- turn flow ----------
+function beginActivation(s) {
+  s.moved = 0; s.acted = false; s.mode = "move";
+  const u = currentUnit(s);
+  if (u) s.cursor = { x: u.x, y: u.y };
+}
+function advanceTurn(s) {
+  if (s.over) return;
+  s.turnIndex++;
+  if (s.turnIndex >= s.queue.length) {          // a new round begins
+    s.round++;
+    checkEnd(s);
+    if (s.over) return;
+    for (const u of s.units) if (u.cooldown > 0) u.cooldown--;
+    if (tideTurnsNextRound(s.round - 1)) applyTideChange(s);
+    buildTurnQueue(s);
+    pushLog(s, "— Round " + s.round + " —");
+  }
+  beginActivation(s);
+  maybeRunEnemy(s);
+}
+function endCurrentTurn(s) {
+  const u = currentUnit(s);
+  if (!u || u.side !== "hero" || s.over || s.busy) return;
+  pushLog(s, u.name + " ends their turn.");
+  advanceTurn(s);
+}
+
+// ---------- enemy AI: hunt the nearest hero, strike when in range ----------
+function enemyPlan(s, enemy) {
+  const heroes = heroesAlive(s);
+  if (!heroes.length) return null;
+  const { dist } = reachableTiles(s, enemy, enemy.move);
+  let best = null;
+  for (const k of dist.keys()) {
+    const [x, y] = k.split(",").map(Number);
+    for (const h of heroes) {
+      const d = manhattan(x, y, h.x, h.y);
+      const canHit = d >= 1 && d <= enemy.range;
+      // Prefer a tile that can strike (weakest hero first), else close the gap.
+      const score = canHit ? 1000 - h.hp * 10 - dist.get(k)
+                           : -d * 10 - dist.get(k);
+      if (!best || score > best.score) best = { x, y, target: canHit ? h : null, score, cost: dist.get(k) };
+    }
+  }
+  return best;
+}
+function runEnemyActivation(s, enemy) {
+  const plan = enemyPlan(s, enemy);
+  if (!plan) return;
+  enemy.x = plan.x; enemy.y = plan.y;
+  if (plan.target && plan.target.alive) applyAttack(s, enemy, plan.target);
+  else pushLog(s, enemy.name + " prowls closer through the shallows.");
+}
+function maybeRunEnemy(s) {
+  const u = currentUnit(s);
+  if (!u || u.side !== "enemy" || s.over) return;
+  if (typeof document === "undefined" || s.instantAI) {   // headless self-test path
+    runEnemyActivation(s, u);
+    advanceTurn(s);
+    return;
+  }
+  s.busy = true;
+  setTimeout(() => {
+    runEnemyActivation(s, u);
+    s.busy = false;
+    advanceTurn(s);
+    draw();
+  }, 650);
+}
+
+// ---------- player actions ----------
+function heroMoveTo(s, hero, tx, ty) {
+  const budget = hero.move - s.moved;
+  const path = findPath(s, hero, tx, ty, budget);
+  if (!path || path.length < 2) return false;
+  s.moved += path.length - 1;
+  hero.x = tx; hero.y = ty;
+  s.cursor = { x: tx, y: ty };
+  beep(520, 0.05);
+  return true;
+}
+function heroActOn(s, hero, tx, ty) {
+  const target = unitAt(s, tx, ty);
+  if (!target || s.acted) return false;
+  if (s.mode === "skill") {
+    if (!hero.skill || hero.cooldown > 0) return false;
+    if (manhattan(hero.x, hero.y, tx, ty) > hero.skill.range) return false;
+    if (hero.kind === "mender" ? target.side !== "hero" : target.side !== "enemy") return false;
+    castSkill(s, hero, target);
+  } else {
+    if (target.side !== "enemy") return false;
+    const d = manhattan(hero.x, hero.y, tx, ty);
+    if (d < 1 || d > hero.range) return false;
+    applyAttack(s, hero, target);
+  }
+  s.acted = true; s.mode = "move";
+  beep(220, 0.09);
+  return true;
+}
+function handleTileClick(s, tx, ty) {
+  if (s.over || s.busy) return;
+  const hero = currentUnit(s);
+  if (!hero || hero.side !== "hero") return;
+  s.cursor = { x: tx, y: ty };
+  const clicked = unitAt(s, tx, ty);
+  if (s.mode === "attack" || s.mode === "skill") {
+    if (heroActOn(s, hero, tx, ty)) return;
+    s.mode = "move";
+  }
+  if (clicked && clicked.side === "enemy" && !s.acted &&
+      manhattan(hero.x, hero.y, tx, ty) <= hero.range) {
+    s.mode = "attack"; heroActOn(s, hero, tx, ty); return;
+  }
+  if (!clicked) heroMoveTo(s, hero, tx, ty);
+}
+
+// ---------- sound (tiny WebAudio blips, no assets) ----------
+let audioCtx = null;
+function beep(freq, dur) {
+  try {
+    if (typeof window === "undefined" || !window.AudioContext) return;
+    audioCtx = audioCtx || new window.AudioContext();
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.frequency.value = freq; o.type = "triangle";
+    g.gain.setValueAtTime(0.08, audioCtx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + dur);
+    o.connect(g); g.connect(audioCtx.destination);
+    o.start(); o.stop(audioCtx.currentTime + dur);
+  } catch (e) { /* silence is fine */ }
+}
+
+// ---------- staged screenshot states (?shot=1|2|3) ----------
+function place(s, id, x, y, hp) {
+  const u = unitById(s, id); u.x = x; u.y = y;
+  if (hp !== undefined) { u.hp = hp; u.alive = hp > 0; }
+  return u;
+}
+function stageShot(s, n) {
+  s.instantAI = true;
+  if (n === 1) {                                   // round 2: the warning
+    s.round = 2; s.altarsLit = [false, false, true];
+    place(s, "kai", 3, 5, 14); place(s, "lina", 2, 6, 12); place(s, "noa", 5, 6, 11);
+    place(s, "eel", 4, 3, 9); place(s, "brute1", 3, 2, 11); place(s, "spit1", 5, 2, 8);
+    place(s, "spit2", 1, 1, 8); place(s, "brute2", 5, 0, 13);
+    buildTurnQueue(s); s.turnIndex = s.queue.indexOf("kai");
+    s.log = ["NOA lights the south Sun Altar! (1/3)",
+             "Yellow stripes: those sandbars drown next round.",
+             "KAI to move — blue = move, red wash = enemy threat."];
+  } else if (n === 2) {                            // round 3: high tide cuts the map
+    s.round = 3; s.altarsLit = [false, true, true];
+    place(s, "kai", 3, 3, 12); place(s, "lina", 5, 5, 10); place(s, "noa", 1, 6, 13);
+    place(s, "eel", 6, 0, 7); place(s, "brute1", 3, 1, 8); place(s, "spit1", 5, 2, 8);
+    place(s, "spit2", 1, 1, 6); place(s, "brute2", 7, 1, 13);
+    buildTurnQueue(s); s.turnIndex = s.queue.indexOf("lina");
+    s.mode = "skill"; s.hover = { x: 5, y: 2 };
+    s.log = ["HIGH TIDE! The central sandbar route is underwater.",
+             "KAI holds the centre altar islet, cut off by the sea.",
+             "LINA lines up SOLAR VOLLEY over the flood."];
+  } else if (n === 3) {                            // round 6: one altar from victory
+    s.round = 6; s.altarsLit = [false, true, true];
+    place(s, "kai", 4, 0, 9); place(s, "lina", 2, 1, 8); place(s, "noa", 5, 1, 10);
+    place(s, "eel", 6, 0, 5); place(s, "brute1", 3, 1, 6);
+    place(s, "spit1", 0, 0, 0); place(s, "spit2", 0, 0, 0); place(s, "brute2", 0, 0, 0);
+    buildTurnQueue(s); s.turnIndex = s.queue.indexOf("kai");
+    s.hover = { x: 4, y: 0 };
+    s.log = ["Two altars burn. KAI stands on the north Sun Altar.",
+             "The reef-host is broken — one activation ends it.",
+             "But the tide rises again next round…"];
+  }
+  beginActivation(s);
+  if (n === 2) { s.mode = "skill"; s.hover = { x: 5, y: 2 }; }
+  if (n === 3) s.hover = { x: 4, y: 0 };
+  return s;
+}
+
+// ---------- drawing ----------
+const canvas = typeof document !== "undefined" ? document.getElementById("game") : null;
+const ctx = canvas ? canvas.getContext("2d") : null;
+let state = createInitialState();
+const BUTTONS = [
+  { id: "attack",   label: "⚔ ATTACK",        x: PANEL_X + 16,  y: 470, w: 150, h: 46 },
+  { id: "skill",    label: "✦ SKILL (Q)",     x: PANEL_X + 178, y: 470, w: 160, h: 46 },
+  { id: "activate", label: "☀ ACTIVATE",      x: PANEL_X + 350, y: 470, w: 152, h: 46 },
+  { id: "end",      label: "END TURN ▸ (E)",  x: PANEL_X + 16,  y: 528, w: 240, h: 52 },
+  { id: "restart",  label: "↺ RESTART (R)",   x: PANEL_X + 268, y: 528, w: 234, h: 52 },
+];
+function rr(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+}
+function text(str, x, y, size, color, align, weight) {
+  ctx.font = (weight || "bold") + " " + size + "px 'Trebuchet MS',Verdana,sans-serif";
+  ctx.fillStyle = color; ctx.textAlign = align || "left"; ctx.textBaseline = "middle";
+  ctx.fillText(str, x, y);
+}
+function tileXY(x, y) { return [BOARD_X + x * CELL, BOARD_Y + y * CELL]; }
+
+function drawTerrainTile(s, x, y) {
+  const [px, py] = tileXY(x, y);
+  const t = terrainAt(x, y), flooded = isFlooded(x, y, s.round);
+  let fill;
+  if (flooded || t === "W") fill = (x + y) % 2 ? "#1593b5" : "#1287a8";
+  else if (t === "S") fill = (x + y) % 2 ? "#f2d492" : "#eccd82";
+  else if (t === "R") fill = "#7d8a8f";
+  else if (t === "A") fill = "#c9b18c";
+  else fill = (x + y) % 2 ? "#3fae6a" : "#379c5f";
+  ctx.fillStyle = fill; ctx.fillRect(px, py, CELL, CELL);
+  if (flooded || t === "W") {                       // wave arcs
+    ctx.strokeStyle = "rgba(255,255,255,.55)"; ctx.lineWidth = 3;
+    for (let i = 0; i < 3; i++) {
+      ctx.beginPath();
+      ctx.arc(px + 22 + i * 24, py + 30 + (i % 2) * 30, 11, Math.PI * 1.1, Math.PI * 1.9);
+      ctx.stroke();
+    }
+    if (flooded) text("FLOODED", px + CELL / 2, py + CELL - 12, 11, "rgba(255,255,255,.85)", "center");
+  }
+  if (t === "S" && !flooded) {                      // sand ripples + shells
+    ctx.strokeStyle = "rgba(180,140,60,.5)"; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(px + 28, py + 34, 14, 0.2, 2.6); ctx.stroke();
+    ctx.beginPath(); ctx.arc(px + 62, py + 62, 11, 0.2, 2.6); ctx.stroke();
+  }
+  if (t === "G" || t === "P") {                     // grass tufts
+    ctx.strokeStyle = "rgba(20,90,45,.55)"; ctx.lineWidth = 2.5;
+    for (const [gx, gy] of [[18, 70], [66, 22], [44, 78]]) {
+      ctx.beginPath();
+      ctx.moveTo(px + gx, py + gy); ctx.lineTo(px + gx - 4, py + gy - 11);
+      ctx.moveTo(px + gx + 5, py + gy); ctx.lineTo(px + gx + 8, py + gy - 12);
+      ctx.stroke();
+    }
+  }
+  if (t === "R") {                                  // reef rock
+    ctx.fillStyle = "#5d6a6f";
+    ctx.beginPath();
+    ctx.moveTo(px + 14, py + 74); ctx.lineTo(px + 34, py + 26); ctx.lineTo(px + 56, py + 40);
+    ctx.lineTo(px + 76, py + 74); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = "#93a3a8";
+    ctx.beginPath(); ctx.moveTo(px + 34, py + 26); ctx.lineTo(px + 46, py + 52);
+    ctx.lineTo(px + 28, py + 56); ctx.closePath(); ctx.fill();
+  }
+  if (t === "P") drawPalm(px + CELL / 2, py + CELL / 2);
+  if (t === "A") drawAltar(s, x, y, px, py);
+  // tide warning: yellow hazard stripes on sand that drowns next round
+  if (t === "S" && !flooded && tideTurnsNextRound(s.round) && tideIsHigh(s.round + 1)) {
+    ctx.save(); ctx.beginPath(); ctx.rect(px, py, CELL, CELL); ctx.clip();
+    ctx.strokeStyle = "rgba(255,190,0,.85)"; ctx.lineWidth = 7;
+    for (let i = -2; i < 5; i++) {
+      ctx.beginPath();
+      ctx.moveTo(px + i * 30, py + CELL + 4); ctx.lineTo(px + i * 30 + CELL * 0.7, py - 4);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+  ctx.strokeStyle = "rgba(4,40,50,.45)"; ctx.lineWidth = 2;
+  ctx.strokeRect(px + 1, py + 1, CELL - 2, CELL - 2);
+}
+function drawPalm(cx, cy) {
+  ctx.strokeStyle = "#7a4a21"; ctx.lineWidth = 7; ctx.lineCap = "round";
+  ctx.beginPath(); ctx.moveTo(cx - 6, cy + 34); ctx.quadraticCurveTo(cx + 2, cy + 4, cx + 8, cy - 18); ctx.stroke();
+  ctx.strokeStyle = "#1e7d46"; ctx.lineWidth = 6;
+  for (const a of [-2.6, -1.9, -1.2, -0.5, 0.15]) {
+    ctx.beginPath(); ctx.moveTo(cx + 8, cy - 18);
+    ctx.quadraticCurveTo(cx + 8 + Math.cos(a) * 26, cy - 18 + Math.sin(a) * 20 - 8,
+                         cx + 8 + Math.cos(a) * 38, cy - 18 + Math.sin(a) * 26 + 8);
+    ctx.stroke();
+  }
+  ctx.fillStyle = "#8a5a2b";
+  ctx.beginPath(); ctx.arc(cx + 2, cy - 12, 5, 0, 7); ctx.arc(cx + 14, cy - 10, 5, 0, 7); ctx.fill();
+}
+function drawAltar(s, x, y, px, py) {
+  const i = altarIndexAt(x, y), lit = i >= 0 && s.altarsLit[i];
+  ctx.fillStyle = "#8a7f72"; rr(px + 12, py + 52, CELL - 24, 26, 5); ctx.fill();
+  ctx.fillStyle = "#a39684"; rr(px + 22, py + 36, CELL - 44, 20, 5); ctx.fill();
+  const cx = px + CELL / 2, cy = py + 26;
+  ctx.strokeStyle = lit ? "#ffd23f" : "#b8a888"; ctx.lineWidth = 4;
+  for (let k = 0; k < 8; k++) {
+    const a = k * Math.PI / 4;
+    ctx.beginPath();
+    ctx.moveTo(cx + Math.cos(a) * 15, cy + Math.sin(a) * 15);
+    ctx.lineTo(cx + Math.cos(a) * 22, cy + Math.sin(a) * 22); ctx.stroke();
+  }
+  ctx.fillStyle = lit ? "#ffd23f" : "#d8c9a3";
+  ctx.beginPath(); ctx.arc(cx, cy, 13, 0, 7); ctx.fill();
+  if (lit) {
+    ctx.fillStyle = "rgba(255,210,63,.22)";
+    ctx.beginPath(); ctx.arc(cx, cy, 24, 0, 7); ctx.fill();
+    text("☀ LIT", cx, py + CELL - 11, 13, "#7a5200", "center");
+  } else text("SUN ALTAR", cx, py + CELL - 11, 11, "#5d4a26", "center");
+}
+
+function drawUnitFigure(u, cx, cy, scale) {
+  const hero = u.side === "hero";
+  const main = hero ? "#2470e0" : "#e8442e";
+  const dark = hero ? "#144a96" : "#9c2716";
+  const skin = "#f2c79b";
+  ctx.save(); ctx.translate(cx, cy); ctx.scale(scale, scale); ctx.lineCap = "round";
+  ctx.fillStyle = "rgba(0,0,0,.25)";
+  ctx.beginPath(); ctx.ellipse(0, 30, 24, 7, 0, 0, 7); ctx.fill();
+  if (u.kind === "brute") {                          // crab: shell, claws, eye stalks
+    ctx.fillStyle = main;
+    ctx.beginPath(); ctx.ellipse(0, 8, 30, 21, 0, 0, 7); ctx.fill();
+    ctx.beginPath(); ctx.arc(-32, -8, 13, 0, 7); ctx.arc(32, -8, 13, 0, 7); ctx.fill();
+    ctx.fillStyle = dark;
+    ctx.beginPath(); ctx.ellipse(0, 2, 20, 12, 0, 0, 7); ctx.fill();
+    ctx.strokeStyle = dark; ctx.lineWidth = 4;
+    for (const sx of [-10, 10]) {
+      ctx.beginPath(); ctx.moveTo(sx, -10); ctx.lineTo(sx, -24); ctx.stroke();
+      ctx.fillStyle = "#fff"; ctx.beginPath(); ctx.arc(sx, -27, 6, 0, 7); ctx.fill();
+      ctx.fillStyle = "#222"; ctx.beginPath(); ctx.arc(sx, -27, 3, 0, 7); ctx.fill();
+    }
+  } else if (u.kind === "spitter") {                 // coral bulb with a snout
+    ctx.fillStyle = main;
+    ctx.beginPath(); ctx.ellipse(0, 12, 22, 24, 0, 0, 7); ctx.fill();
+    ctx.fillStyle = "#ff8a5c";
+    for (const [bx, by, br] of [[-14, -6, 8], [12, -12, 9], [0, -20, 8], [-18, 12, 7], [18, 10, 7]]) {
+      ctx.beginPath(); ctx.arc(bx, by, br, 0, 7); ctx.fill();
+    }
+    ctx.fillStyle = dark; ctx.beginPath(); ctx.ellipse(0, 4, 9, 12, 0, 0, 7); ctx.fill();
+    ctx.fillStyle = "#fff";
+    ctx.beginPath(); ctx.arc(-8, -14, 5, 0, 7); ctx.arc(8, -14, 5, 0, 7); ctx.fill();
+    ctx.fillStyle = "#222";
+    ctx.beginPath(); ctx.arc(-8, -14, 2.5, 0, 7); ctx.arc(8, -14, 2.5, 0, 7); ctx.fill();
+  } else if (u.kind === "eel") {                     // volt eel: S-curve body, fin
+    ctx.strokeStyle = main; ctx.lineWidth = 15;
+    ctx.beginPath(); ctx.moveTo(-26, 22);
+    ctx.bezierCurveTo(-6, -2, 4, 26, 18, 2); ctx.stroke();
+    ctx.fillStyle = "#ffd23f";
+    ctx.beginPath(); ctx.moveTo(2, -6); ctx.lineTo(16, -26); ctx.lineTo(20, -4); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = main; ctx.beginPath(); ctx.arc(22, -2, 12, 0, 7); ctx.fill();
+    ctx.fillStyle = "#fff"; ctx.beginPath(); ctx.arc(26, -6, 5, 0, 7); ctx.fill();
+    ctx.fillStyle = "#222"; ctx.beginPath(); ctx.arc(27, -6, 2.5, 0, 7); ctx.fill();
+    ctx.strokeStyle = "#ffd23f"; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(-30, 8); ctx.lineTo(-22, 2); ctx.lineTo(-28, -4); ctx.stroke();
+  } else {                                           // the three heroes
+    ctx.fillStyle = main;                            // cloak / robe
+    ctx.beginPath();
+    ctx.moveTo(-17, 30); ctx.lineTo(-11, -8); ctx.lineTo(11, -8); ctx.lineTo(17, 30);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = dark; ctx.fillRect(-13, 12, 26, 6);          // belt
+    ctx.fillStyle = skin; ctx.beginPath(); ctx.arc(0, -19, 12, 0, 7); ctx.fill();
+    if (u.kind === "blade") {
+      ctx.fillStyle = "#ffd23f";                     // sun crest
+      ctx.beginPath(); ctx.moveTo(-12, -26); ctx.lineTo(0, -42); ctx.lineTo(12, -26);
+      ctx.lineTo(0, -31); ctx.closePath(); ctx.fill();
+      ctx.strokeStyle = "#dfe9f2"; ctx.lineWidth = 6;            // waveblade
+      ctx.beginPath(); ctx.moveTo(14, 8); ctx.lineTo(34, -24); ctx.stroke();
+      ctx.strokeStyle = "#8a5a2b"; ctx.lineWidth = 5;
+      ctx.beginPath(); ctx.moveTo(10, 14); ctx.lineTo(16, 4); ctx.stroke();
+      ctx.fillStyle = "#7fd4e8"; ctx.beginPath(); ctx.arc(-18, 6, 11, 0, 7); ctx.fill(); // shell shield
+    } else if (u.kind === "archer") {
+      ctx.fillStyle = "#ff9f1c";                     // sun hood
+      ctx.beginPath(); ctx.moveTo(-14, -14); ctx.lineTo(0, -40); ctx.lineTo(14, -14);
+      ctx.lineTo(7, -24); ctx.lineTo(-7, -24); ctx.closePath(); ctx.fill();
+      ctx.strokeStyle = "#8a5a2b"; ctx.lineWidth = 5;            // bow
+      ctx.beginPath(); ctx.arc(20, -2, 24, -1.25, 1.25); ctx.stroke();
+      ctx.strokeStyle = "#fff"; ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(20 + Math.cos(-1.25) * 24, -2 + Math.sin(-1.25) * 24);
+      ctx.lineTo(20 + Math.cos(1.25) * 24, -2 + Math.sin(1.25) * 24); ctx.stroke();
+      ctx.strokeStyle = "#ffd23f"; ctx.lineWidth = 4;            // sun arrow
+      ctx.beginPath(); ctx.moveTo(6, -2); ctx.lineTo(38, -2); ctx.stroke();
+    } else {                                         // mender
+      ctx.fillStyle = "#3ddc84";                     // leaf circlet
+      ctx.beginPath(); ctx.ellipse(0, -30, 14, 6, 0, 0, 7); ctx.fill();
+      ctx.strokeStyle = "#8a5a2b"; ctx.lineWidth = 5;            // tide staff
+      ctx.beginPath(); ctx.moveTo(20, 30); ctx.lineTo(24, -26); ctx.stroke();
+      ctx.fillStyle = "#3ddc84";
+      ctx.fillRect(17, -38, 14, 5); ctx.fillRect(21.5, -42, 5, 14);   // heal cross
+      ctx.fillStyle = "#bff3d4"; ctx.beginPath(); ctx.arc(-16, 8, 8, 0, 7); ctx.fill();
+    }
+  }
+  ctx.restore();
+}
+function drawUnit(s, u) {
+  const [px, py] = tileXY(u.x, u.y);
+  const cx = px + CELL / 2, cy = py + CELL / 2 - 4;
+  const cur = currentUnit(s);
+  if (cur && cur.id === u.id) {                      // active-unit ring
+    ctx.strokeStyle = "#ffd23f"; ctx.lineWidth = 5;
+    ctx.beginPath(); ctx.arc(cx, cy + 4, 40, 0, 7); ctx.stroke();
+    ctx.fillStyle = "#ffd23f";
+    ctx.beginPath(); ctx.moveTo(cx - 10, py + 2); ctx.lineTo(cx + 10, py + 2);
+    ctx.lineTo(cx, py + 16); ctx.closePath(); ctx.fill();
+  }
+  drawUnitFigure(u, cx, cy, 0.92);
+  // HP bar + name plate
+  const w = 62, frac = Math.max(0, u.hp / u.maxHp);
+  ctx.fillStyle = "rgba(0,0,0,.55)"; rr(cx - w / 2 - 2, py + CELL - 24, w + 4, 21, 4); ctx.fill();
+  ctx.fillStyle = "#3a3a3a"; ctx.fillRect(cx - w / 2, py + CELL - 22, w, 7);
+  ctx.fillStyle = u.side === "hero" ? "#3ddc84" : "#ff5347";
+  ctx.fillRect(cx - w / 2, py + CELL - 22, w * frac, 7);
+  const plate = { brute: "BRUTE", spitter: "SPITTER", eel: "EEL" }[u.kind] || u.name;
+  text(plate + " " + u.hp, cx, py + CELL - 9, 11.5, "#ffffff", "center");
+}
+
+function drawOverlays(s) {
+  const hero = currentUnit(s);
+  if (s.showThreat && !s.over) {                     // red enemy-threat wash
+    ctx.fillStyle = "rgba(255,60,40,.27)";
+    for (const k of threatTiles(s)) {
+      const [x, y] = k.split(",").map(Number);
+      const [px, py] = tileXY(x, y);
+      ctx.fillRect(px + 3, py + 3, CELL - 6, CELL - 6);
+    }
+  }
+  if (!hero || hero.side !== "hero" || s.over) return;
+  if (s.mode === "move") {                           // blue movement range
+    const { dist } = reachableTiles(s, hero, hero.move - s.moved);
+    for (const k of dist.keys()) {
+      const [x, y] = k.split(",").map(Number);
+      if (x === hero.x && y === hero.y) continue;
+      const [px, py] = tileXY(x, y);
+      ctx.fillStyle = "rgba(36,140,255,.42)"; ctx.fillRect(px + 3, py + 3, CELL - 6, CELL - 6);
+      ctx.strokeStyle = "rgba(160,215,255,.95)"; ctx.lineWidth = 2.5;
+      ctx.strokeRect(px + 4, py + 4, CELL - 8, CELL - 8);
+      ctx.fillStyle = "rgba(255,255,255,.9)";
+      ctx.beginPath(); ctx.arc(px + CELL / 2, py + CELL / 2, 5, 0, 7); ctx.fill();
+    }
+    // path preview to the hovered tile
+    if (s.hover) {
+      const path = findPath(s, hero, s.hover.x, s.hover.y, hero.move - s.moved);
+      if (path && path.length > 1) {
+        ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 5; ctx.setLineDash([2, 10]);
+        ctx.beginPath();
+        path.forEach(([x, y], i) => {
+          const [px, py] = tileXY(x, y);
+          if (i === 0) ctx.moveTo(px + 45, py + 45); else ctx.lineTo(px + 45, py + 45);
+        });
+        ctx.stroke(); ctx.setLineDash([]);
+      }
+    }
+  } else {                                           // attack / skill range
+    const range = s.mode === "skill" && hero.skill ? hero.skill.range : hero.range;
+    for (const [x, y] of attackRangeTiles(s, hero, range)) {
+      const [px, py] = tileXY(x, y);
+      const target = unitAt(s, x, y);
+      const valid = target && (hero.kind === "mender" && s.mode === "skill"
+        ? target.side === "hero" : target.side === "enemy");
+      ctx.fillStyle = valid ? "rgba(255,60,40,.45)" : "rgba(255,60,40,.20)";
+      ctx.fillRect(px + 3, py + 3, CELL - 6, CELL - 6);
+      ctx.strokeStyle = valid ? "#ff2d1e" : "rgba(255,120,100,.8)";
+      ctx.lineWidth = valid ? 4 : 2;
+      ctx.strokeRect(px + 4, py + 4, CELL - 8, CELL - 8);
+      if (valid) text("◎", px + CELL / 2, py + 18, 24, "#ffffff", "center");
+    }
+    if (s.hover && unitAt(s, s.hover.x, s.hover.y)) {   // aim line to the target
+      const [hx, hy] = tileXY(hero.x, hero.y), [tx, ty] = tileXY(s.hover.x, s.hover.y);
+      ctx.strokeStyle = "#ffd23f"; ctx.lineWidth = 4; ctx.setLineDash([9, 7]);
+      ctx.beginPath(); ctx.moveTo(hx + 45, hy + 41); ctx.lineTo(tx + 45, ty + 41); ctx.stroke();
+      ctx.setLineDash([]);
+    }
+  }
+  // keyboard cursor
+  const [cxp, cyp] = tileXY(s.cursor.x, s.cursor.y);
+  ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 3.5;
+  ctx.strokeRect(cxp + 6, cyp + 6, CELL - 12, CELL - 12);
+}
+
+function tideBannerText(s) {
+  if (tideIsHigh(s.round))
+    return tideTurnsNextRound(s.round) ? "🌊 HIGH TIDE — SANDBARS FLOODED · falls in 1 turn"
+                                       : "🌊 HIGH TIDE — SANDBARS FLOODED";
+  return tideTurnsNextRound(s.round) ? "⚠ HIGH TIDE IN 1 TURN!"
+                                     : "☀ LOW TIDE — sandbars open";
+}
+function drawTopBar(s) {
+  ctx.fillStyle = "#04222e"; ctx.fillRect(0, 0, 1280, 56);
+  text("🌊 TIDEBREAK", 18, 29, 31, "#ffd23f", "left");
+  text("tide tactics", 258, 31, 15, "#9fd8e8", "left", "normal");
+  const warn = !tideIsHigh(s.round) && tideTurnsNextRound(s.round);
+  ctx.fillStyle = tideIsHigh(s.round) ? "#0e6e96" : warn ? "#b97d00" : "#0a5c46";
+  rr(468, 8, 470, 40, 20); ctx.fill();
+  ctx.strokeStyle = "#ffd23f"; ctx.lineWidth = 2; rr(468, 8, 470, 40, 20); ctx.stroke();
+  text(tideBannerText(s), 703, 29, 19, "#ffffff", "center");
+  text("☀ Altars " + altarsLitCount(s) + "/3", 962, 29, 24, "#ffd23f", "left");
+  text("ROUND " + s.round + "/" + ROUND_LIMIT, 1262, 29, 24, "#ffffff", "right");
+}
+
+function drawTurnOrder(s) {
+  text("TURN ORDER  ▸  fastest acts first", PANEL_X + 16, 80, 16, "#9fd8e8", "left");
+  const cur = currentUnit(s);
+  const chipW = 60;
+  s.queue.forEach((id, i) => {
+    const u = unitById(s, id);
+    const x = PANEL_X + 12 + i * (chipW + 3), y = 104;
+    const isCur = cur && cur.id === id;
+    ctx.fillStyle = !u.alive ? "#274b57" : isCur ? "#ffd23f" : u.side === "hero" ? "#17548f" : "#7c2417";
+    rr(x, y, chipW, 64, 9); ctx.fill();
+    if (isCur) { ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 3; rr(x, y, chipW, 64, 9); ctx.stroke(); }
+    if (u.alive) drawUnitFigure(u, x + chipW / 2, y + 27, 0.52);
+    text(u.name.split(" ")[0], x + chipW / 2, y + 54, 12,
+         isCur ? "#5d4300" : u.alive ? "#ffffff" : "#7fa3ad", "center");
+    if (isCur) text("▼ NOW", x + chipW / 2, y - 8, 11, "#ffd23f", "center");
+  });
+}
+
+function previewLine(s) {
+  const hero = currentUnit(s);
+  if (s.over) return s.banner;
+  if (!hero) return "";
+  if (hero.side === "enemy") return hero.name + " is hunting…";
+  if (canActivateAltar(s, hero) >= 0)
+    return "☀ ACTIVATE → Altars " + (altarsLitCount(s) + 1) + "/3" +
+           (altarsLitCount(s) + 1 >= 3 ? " · VICTORY!" : " · altar lit!");
+  if (standingOnUnlitAltar(s, hero))
+    return "☀ Channeling… hold this altar — ACTIVATE at the start of your next turn.";
+  const t = s.hover ? unitAt(s, s.hover.x, s.hover.y) : null;
+  if (t && t.side === "enemy") {
+    const d = manhattan(hero.x, hero.y, t.x, t.y);
+    if (s.mode === "skill" && hero.skill && hero.kind !== "mender" && d <= hero.skill.range)
+      return hero.skill.name + " → " + t.name.split(" ").pop() + ": " +
+             damagePreview(s, hero, t, hero.skill.dmg) + " dmg" +
+             (hero.kind === "blade" ? " + knockback 2" : "") +
+             (hasCover(t.x, t.y) ? " (cover −1)" : "") +
+             " · HP " + t.hp + "→" + Math.max(0, t.hp - damagePreview(s, hero, t, hero.skill.dmg));
+    if (d <= hero.range)
+      return "ATTACK → " + t.name.split(" ").pop() + ": " + damagePreview(s, hero, t, hero.dmg) + " dmg" +
+             (hasCover(t.x, t.y) ? " (cover −1)" : "") +
+             " · HP " + t.hp + "→" + Math.max(0, t.hp - damagePreview(s, hero, t, hero.dmg));
+    return t.name + " — HP " + t.hp + "/" + t.maxHp + ", range " + t.range + ", dmg " + t.dmg;
+  }
+  if (t && t.side === "hero" && hero.kind === "mender" && s.mode === "skill")
+    return "HEALING TIDE → " + t.name + ": +" + Math.min(6, t.maxHp - t.hp) + " HP";
+  if (s.hover && isLowSand(s.hover.x, s.hover.y) && !tideIsHigh(s.round) && tideTurnsNextRound(s.round))
+    return "⚠ This sandbar drowns next round — do not end a turn on it!";
+  return hero.name + " to act: click blue to move, red foe to strike.";
+}
+
+function drawPanel(s) {
+  ctx.fillStyle = "#08384a"; rr(PANEL_X, 64, PANEL_W, 720, 12); ctx.fill();
+  ctx.strokeStyle = "rgba(159,216,232,.35)"; ctx.lineWidth = 2;
+  rr(PANEL_X, 64, PANEL_W, 720, 12); ctx.stroke();
+  drawTurnOrder(s);
+  // objective
+  ctx.fillStyle = "#0a4a5e"; rr(PANEL_X + 12, 176, PANEL_W - 24, 74, 10); ctx.fill();
+  text("OBJECTIVE", PANEL_X + 26, 194, 14, "#9fd8e8", "left");
+  text("☀ Light all 3 Sun Altars (" + altarsLitCount(s) + "/3)  —  or defeat", PANEL_X + 26, 216, 19, "#ffffff", "left");
+  text("the 5 reef-host foes before round 12 ends.", PANEL_X + 26, 239, 19, "#ffffff", "left");
+  // selected / current unit card
+  const u = currentUnit(s);
+  ctx.fillStyle = "#0a4a5e"; rr(PANEL_X + 12, 262, PANEL_W - 24, 118, 10); ctx.fill();
+  if (u) {
+    drawUnitFigure(u, PANEL_X + 62, 318, 1.05);
+    text(u.name + " — " + u.title, PANEL_X + 112, 288, 24, u.side === "hero" ? "#7fd4e8" : "#ff9a8a", "left");
+    text("HP " + u.hp + "/" + u.maxHp + "   MOVE " + u.move + "   RANGE " + u.range + "   DMG " + u.dmg,
+         PANEL_X + 112, 318, 18, "#ffffff", "left");
+    if (u.skill)
+      text("✦ " + u.skill.name + ": " + u.skill.desc +
+           (u.cooldown > 0 ? " · in " + u.cooldown : " · READY"),
+           PANEL_X + 112, 346, 16, u.cooldown > 0 ? "#9fb6bd" : "#ffd23f", "left");
+    else
+      text("Reef-host foe — it hunts the nearest hero.", PANEL_X + 112, 346, 17, "#ffb3a3", "left");
+    if (u.side === "hero")
+      text("Moved " + s.moved + "/" + u.move + "   ·   Action: " + (s.acted ? "spent" : "ready") +
+           "   ·   Mode: " + s.mode.toUpperCase(), PANEL_X + 26, 368, 16, "#cfeef7", "left");
+  }
+  // preview / hint line
+  ctx.fillStyle = "#04222e"; rr(PANEL_X + 12, 392, PANEL_W - 24, 62, 10); ctx.fill();
+  ctx.strokeStyle = "#ffd23f"; ctx.lineWidth = 1.5; rr(PANEL_X + 12, 392, PANEL_W - 24, 62, 10); ctx.stroke();
+  text(previewLine(s), PANEL_X + PANEL_W / 2, 424, 18.5, "#ffe9a3", "center");
+  // buttons
+  for (const b of BUTTONS) {
+    let fill = "#17548f", label = b.label, fg = "#ffffff";
+    const hero = u && u.side === "hero" ? u : null;
+    if (b.id === "attack" && s.mode === "attack") fill = "#c22e1c";
+    if (b.id === "skill") {
+      if (hero && hero.skill) label = "✦ " + hero.skill.name;
+      if (s.mode === "skill") fill = "#b97d00";
+      if (!hero || !hero.skill || hero.cooldown > 0 || s.acted) fill = "#274b57";
+    }
+    if (b.id === "activate") {
+      const can = hero && canActivateAltar(s, hero) >= 0 && !s.acted;
+      label = can && altarsLitCount(s) === 2 ? "☀ ACTIVATE · WIN" : "☀ ACTIVATE";
+      fill = can ? "#e8a400" : "#274b57";
+      if (can) fg = "#3a2a00";
+    }
+    if (b.id === "end") fill = "#1e8a5a";
+    if (b.id === "restart") fill = "#33565f";
+    ctx.fillStyle = fill; rr(b.x, b.y, b.w, b.h, 10); ctx.fill();
+    ctx.strokeStyle = "rgba(255,255,255,.5)"; ctx.lineWidth = 1.5; rr(b.x, b.y, b.w, b.h, 10); ctx.stroke();
+    text(label, b.x + b.w / 2, b.y + b.h / 2 + 1, b.id === "activate" ? 18 : 17, fg, "center");
+  }
+  // battle log
+  text("BATTLE LOG", PANEL_X + 16, 604, 14, "#9fd8e8", "left");
+  s.log.slice(-4).forEach((line, i) =>
+    text("• " + line, PANEL_X + 16, 628 + i * 24, 16.5, "#e6f6fb", "left", "normal"));
+  text("Click · Arrows/WASD · Enter · Q skill · E end turn · R restart",
+       PANEL_X + PANEL_W / 2, 762, 14.5, "#9fd8e8", "center", "normal");
+}
+
+function draw() {
+  if (!ctx) return;
+  const s = state;
+  ctx.fillStyle = "#073b4c"; ctx.fillRect(0, 0, 1280, 800);
+  drawTopBar(s);
+  for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++) drawTerrainTile(s, x, y);
+  drawOverlays(s);
+  for (const u of s.units) if (u.alive) drawUnit(s, u);
+  // floating combat text
+  for (const f of s.fx) {
+    const [px, py] = tileXY(f.x, f.y);
+    text(f.text, px + 45, py + 18 - f.t * 26, 24, f.color, "center");
+  }
+  drawPanel(s);
+  if (s.over) {
+    ctx.fillStyle = "rgba(4,34,46,.72)"; ctx.fillRect(BOARD_X, BOARD_Y, 720, 720);
+    text(s.won ? "☀ VICTORY ☀" : "🌊 DEFEAT 🌊", BOARD_X + 360, 360, 64,
+         s.won ? "#ffd23f" : "#ff9a8a", "center");
+    text(s.banner, BOARD_X + 360, 424, 25, "#ffffff", "center");
+    text("Altars " + altarsLitCount(s) + "/3 · Foes left " + enemiesAlive(s).length +
+         " · Round " + Math.min(s.round, ROUND_LIMIT) + " — press R to play again",
+         BOARD_X + 360, 466, 20, "#cfeef7", "center");
+  }
+}
+
+// ---------- input ----------
+function pressButton(s, id) {
+  const hero = currentUnit(s);
+  if (id === "restart") { state = createInitialState(); maybeRunEnemy(state); return; }
+  if (!hero || hero.side !== "hero" || s.over || s.busy) return;
+  if (id === "attack" && !s.acted) s.mode = s.mode === "attack" ? "move" : "attack";
+  if (id === "skill" && hero.skill && hero.cooldown <= 0 && !s.acted)
+    s.mode = s.mode === "skill" ? "move" : "skill";
+  if (id === "activate" && !s.acted && activateAltar(s, hero)) { s.acted = true; beep(880, 0.16); }
+  if (id === "end") endCurrentTurn(s);
+}
+function canvasPos(evt) {
+  const r = canvas.getBoundingClientRect();
+  return [(evt.clientX - r.left) * 1280 / r.width, (evt.clientY - r.top) * 800 / r.height];
+}
+function tileFromPos(mx, my) {
+  const x = Math.floor((mx - BOARD_X) / CELL), y = Math.floor((my - BOARD_Y) / CELL);
+  return x >= 0 && y >= 0 && x < COLS && y < ROWS ? { x, y } : null;
+}
+function fitCanvas() {
+  if (!canvas || typeof window === "undefined") return;
+  const scale = Math.min(window.innerWidth / 1280, window.innerHeight / 800);
+  canvas.style.width = Math.floor(1280 * scale) + "px";
+  canvas.style.height = Math.floor(800 * scale) + "px";
+}
+function boot() {
+  if (!canvas) return;
+  const q = typeof location !== "undefined" ? location.search : "";
+  const m = /[?&]shot=([123])/.exec(q || "");
+  if (m) stageShot(state, Number(m[1]));
+  else maybeRunEnemy(state);
+  canvas.addEventListener("mousemove", evt => {
+    const [mx, my] = canvasPos(evt);
+    state.hover = tileFromPos(mx, my);
+    draw();
+  });
+  canvas.addEventListener("click", evt => {
+    const [mx, my] = canvasPos(evt);
+    for (const b of BUTTONS)
+      if (mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + b.h) {
+        pressButton(state, b.id); draw(); return;
+      }
+    const t = tileFromPos(mx, my);
+    if (t) { handleTileClick(state, t.x, t.y); draw(); }
+  });
+  document.addEventListener("keydown", evt => {
+    const k = evt.key.toLowerCase();
+    const cur = state.cursor;
+    if (k === "arrowleft" || k === "a") cur.x = Math.max(0, cur.x - 1);
+    else if (k === "arrowright" || k === "d") cur.x = Math.min(COLS - 1, cur.x + 1);
+    else if (k === "arrowup" || k === "w") cur.y = Math.max(0, cur.y - 1);
+    else if (k === "arrowdown" || k === "s") cur.y = Math.min(ROWS - 1, cur.y + 1);
+    else if (k === "enter" || k === " ") handleTileClick(state, cur.x, cur.y);
+    else if (k === "q") pressButton(state, "skill");
+    else if (k === "e") pressButton(state, "end");
+    else if (k === "r") pressButton(state, "restart");
+    else if (k === "escape") state.mode = "move";
+    else return;
+    evt.preventDefault();
+    state.hover = { x: cur.x, y: cur.y };
+    draw();
+  });
+  window.addEventListener("resize", fitCanvas);
+  fitCanvas();
+  draw();
+  // gentle animation loop for floating combat text
+  let last = 0;
+  const tick = ts => {
+    if (state.fx.length) {
+      const dt = Math.min(0.05, (ts - last) / 1000 || 0.016);
+      for (const f of state.fx) f.t += dt;
+      state.fx = state.fx.filter(f => f.t < 1.1);
+      draw();
+    }
+    last = ts;
+    if (typeof requestAnimationFrame !== "undefined") requestAnimationFrame(tick);
+  };
+  if (typeof requestAnimationFrame !== "undefined") requestAnimationFrame(tick);
+}
+boot();
+
+// Exposed for the headless self-test (no effect in the browser).
+if (typeof window !== "undefined") {
+  window.TIDEBREAK = { createInitialState, stageShot, reachableTiles, findPath,
+    threatTiles, damagePreview, handleTileClick, pressButton, endCurrentTurn,
+    activateAltar, canActivateAltar, currentUnit, unitById, tideIsHigh, maybeRunEnemy,
+    isFlooded, isPassable, altarsLitCount, enemiesAlive, heroesAlive, draw,
+    getState: () => state, setState: s => { state = s; } };
+}
+</script>
+</body>
+</html>
